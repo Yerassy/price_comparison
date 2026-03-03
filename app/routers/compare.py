@@ -95,6 +95,8 @@ async def compare_prices(
         errors.append(f"Freedom parser error: {freedom_result}")
     else:
         freedom_products = freedom_result
+        if freedom_parser.last_errors:
+            errors.extend([f"Freedom parser error: {msg}" for msg in freedom_parser.last_errors])
 
     offers = kaspi_products + freedom_products
     offers.sort(key=lambda x: _to_float(x.get("price")) or float("inf"))

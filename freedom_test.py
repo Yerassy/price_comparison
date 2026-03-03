@@ -7,8 +7,15 @@ CITY_COOKIE = r'%7B%22city_id%22%3A37%2C%22city_name_ru%22%3A%22%D0%90%D0%BB%D0%
 async def main():
     parser = FreedomParser(city_cookie_value=CITY_COOKIE)
 
-    products = await parser.parse_multiple_pages(pages=1, concurrency=1)
+    products = await parser.parse_multiple_pages(pages=1, query="iPhone 15", concurrency=1)
     print("Товаров найдено:", len(products))
+    if parser.last_errors:
+        print("Ошибки:")
+        for err in parser.last_errors:
+            print("-", err)
+    print("Попытки Freedom API:")
+    for attempt in parser.last_attempts:
+        print(attempt)
     for p in products[:10]:
         print(p)
 

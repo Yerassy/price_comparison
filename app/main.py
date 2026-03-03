@@ -5,7 +5,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from app.database import engine
 from app import models
-from app.routers import compare, marketplace, product
+from app.routers import compare, marketplace, parser_debug, product
 
 models.Base.metadata.create_all(bind=engine)
 
@@ -14,6 +14,7 @@ app = FastAPI()
 app.include_router(product.router)
 app.include_router(marketplace.router)
 app.include_router(compare.router)
+app.include_router(parser_debug.router)
 
 static_dir = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=static_dir), name="static")
