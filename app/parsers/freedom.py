@@ -1,4 +1,5 @@
 import asyncio
+import os
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -12,7 +13,7 @@ class FreedomParser:
 
     def __init__(
         self,
-        city_cookie_value: str,
+        city_cookie_value: Optional[str] = None,
         base_api_url: str = "https://fmobile.kz/api/products",
         base_site_url: str = "https://fmobile.kz",
         timeout_s: float = 20.0,
@@ -21,8 +22,8 @@ class FreedomParser:
         self.base_site_url = base_site_url
         self.timeout_s = timeout_s
 
-        # Критично: city cookie должна быть ASCII (URL-encoded) -> без UnicodeEncodeError
-        self.cookies = {"city": city_cookie_value}
+        city_cookie = city_cookie_value or os.getenv("FREEDOM_CITY_COOKIE", "")
+        self.cookies = {"city": city_cookie} if city_cookie else {}
 
         # Заголовки как у браузера (часто помогают убрать 403)
         self.headers = {
@@ -34,8 +35,10 @@ class FreedomParser:
             "Origin": self.base_site_url,
         }
 
-    async def parse_page(self, page: int = 1) -> List[Dict[str, Any]]:
-        url = f"{self.base_api_url}?page={page}"
+    async def parse_page(self, page: int = 1, query: Optional[str] = None) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"page": page}
+        if query:
+            params["search"] = query
 
         async with httpx.AsyncClient(
             headers=self.headers,
@@ -43,21 +46,26 @@ class FreedomParser:
             timeout=self.timeout_s,
             follow_redirects=True,
         ) as client:
-            r = await client.get(url)
+            r = await client.get(self.base_api_url, params=params)
 
             # Если 403 — покажем полезную диагностику
             if r.status_code == 403:
                 raise RuntimeError(
                     f"403 Forbidden от Freedom API. "
                     f"Нужно больше cookies/headers. "
-                    f"URL={url}. "
+                    f"URL={str(r.request.url)}. "
                     f"Пример тела (первые 200): {r.text[:200]!r}"
                 )
 
             r.raise_for_status()
 
             data = r.json()
-            items = data.get("products", []) or []
+            items = (
+                data.get("products")
+                or data.get("items")
+                or (data.get("data") or {}).get("products")
+                or []
+            )
 
             products: List[Dict[str, Any]] = []
             for item in items:
@@ -76,6 +84,7 @@ class FreedomParser:
                         "rating": item.get("rating"),
                         "reviews": item.get("reviews") or item.get("reviews_count"),
                         "link": product_url,
+                        "marketplace": "Freedom",
                     }
                 )
 
@@ -84,6 +93,7 @@ class FreedomParser:
     async def parse_multiple_pages(
         self,
         pages: int = 1,
+        query: Optional[str] = None,
         concurrency: int = 3,
         delay_s: float = 0.2,
     ) -> List[Dict[str, Any]]:
@@ -98,7 +108,7 @@ class FreedomParser:
 
         async def _worker(p: int) -> List[Dict[str, Any]]:
             async with sem:
-                return await self.parse_page(p)
+                return await self.parse_page(p, query=query)
 
         # батчим по concurrency, чтобы контролировать нагрузку
         for start in range(1, pages + 1, concurrency):

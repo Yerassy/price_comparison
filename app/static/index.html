@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Price Comparison Demo</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --card: #ffffff;
+      --text: #182230;
+      --muted: #637083;
+      --line: #dde4ee;
+      --primary: #0f6bdc;
+      --primary-2: #0b53aa;
+      --ok: #2f9e44;
+      --danger: #d6336c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: var(--text);
+      background: radial-gradient(circle at 10% 10%, #e8f1ff 0, var(--bg) 55%);
+    }
+    .wrap { max-width: 1100px; margin: 0 auto; padding: 24px 16px 40px; }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: 0 8px 18px rgba(18, 38, 63, 0.06);
+    }
+    h1 { margin: 0 0 8px; font-size: 28px; }
+    .muted { color: var(--muted); margin: 0 0 16px; }
+    form { display: grid; grid-template-columns: 1fr 120px 130px; gap: 10px; }
+    input, select, button {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 15px;
+      background: #fff;
+    }
+    button {
+      border: none;
+      background: var(--primary);
+      color: #fff;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button:hover { background: var(--primary-2); }
+    .stats {
+      margin-top: 14px;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .stat {
+      background: #f8fbff;
+      border: 1px solid #d9e8ff;
+      border-radius: 10px;
+      padding: 8px 10px;
+      color: #22466f;
+      font-size: 14px;
+    }
+    .section { margin-top: 18px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+      background: var(--card);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    th, td {
+      padding: 10px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      font-size: 14px;
+      vertical-align: top;
+    }
+    th { background: #f3f7fc; color: #29415f; font-weight: 600; }
+    .price { font-weight: 700; color: var(--ok); white-space: nowrap; }
+    .tag {
+      display: inline-block;
+      border-radius: 999px;
+      font-size: 12px;
+      padding: 4px 8px;
+      border: 1px solid var(--line);
+      color: #2f455f;
+    }
+    .error {
+      margin-top: 10px;
+      color: var(--danger);
+      font-size: 14px;
+      white-space: pre-wrap;
+    }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    @media (max-width: 800px) {
+      form { grid-template-columns: 1fr; }
+      th:nth-child(4), td:nth-child(4), th:nth-child(5), td:nth-child(5) { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="panel">
+      <h1>Price Comparison</h1>
+      <p class="muted">Демо-витрина для предзащиты: сравнение цен по Kaspi и Freedom.</p>
+      <form id="searchForm">
+        <input id="query" name="query" type="text" placeholder="Например: iPhone 15 128" required minlength="2" />
+        <select id="pages" name="pages">
+          <option value="1">1 стр.</option>
+          <option value="2">2 стр.</option>
+          <option value="3">3 стр.</option>
+        </select>
+        <button type="submit">Найти</button>
+      </form>
+
+      <div id="stats" class="stats"></div>
+      <div id="errors" class="error"></div>
+    </div>
+
+    <div class="section">
+      <h2>Лучшие предложения</h2>
+      <table id="bestTable">
+        <thead>
+          <tr>
+            <th>Товар</th>
+            <th>Мин. цена</th>
+            <th>Где купить</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <h2>Все офферы</h2>
+      <table id="offersTable">
+        <thead>
+          <tr>
+            <th>Маркетплейс</th>
+            <th>Товар</th>
+            <th>Цена</th>
+            <th>Рейтинг</th>
+            <th>Отзывы</th>
+            <th>Ссылка</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const searchForm = document.getElementById("searchForm");
+    const stats = document.getElementById("stats");
+    const errors = document.getElementById("errors");
+    const offersBody = document.querySelector("#offersTable tbody");
+    const bestBody = document.querySelector("#bestTable tbody");
+
+    function fmtPrice(price) {
+      if (price === null || price === undefined || Number.isNaN(Number(price))) return "n/a";
+      return Number(price).toLocaleString("ru-RU") + " ₸";
+    }
+
+    function setStats(summary) {
+      stats.innerHTML = "";
+      const items = [
+        ["Kaspi", summary.kaspi_count],
+        ["Freedom", summary.freedom_count],
+        ["Всего офферов", summary.total_offers],
+        ["Уникальных товаров", summary.best_items]
+      ];
+      items.forEach(([label, value]) => {
+        const div = document.createElement("div");
+        div.className = "stat";
+        div.textContent = `${label}: ${value}`;
+        stats.appendChild(div);
+      });
+    }
+
+    function renderOffers(offers) {
+      offersBody.innerHTML = "";
+      offers.slice(0, 120).forEach(item => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><span class="tag">${item.marketplace || "n/a"}</span></td>
+          <td>${item.name || "n/a"}</td>
+          <td class="price">${fmtPrice(item.price)}</td>
+          <td>${item.rating ?? "n/a"}</td>
+          <td>${item.reviews ?? "n/a"}</td>
+          <td>${item.link ? `<a href="${item.link}" target="_blank" rel="noopener noreferrer">Открыть</a>` : "n/a"}</td>
+        `;
+        offersBody.appendChild(tr);
+      });
+    }
+
+    function renderBest(best) {
+      bestBody.innerHTML = "";
+      best.slice(0, 50).forEach(item => {
+        const links = (item.offers || [])
+          .slice(0, 3)
+          .map(o => o.link ? `<a href="${o.link}" target="_blank" rel="noopener noreferrer">${o.marketplace}: ${fmtPrice(o.price)}</a>` : `${o.marketplace}: ${fmtPrice(o.price)}`)
+          .join("<br/>");
+
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${item.name || "n/a"}</td>
+          <td class="price">${fmtPrice(item.min_price)}</td>
+          <td>${links || "n/a"}</td>
+        `;
+        bestBody.appendChild(tr);
+      });
+    }
+
+    async function fetchData(query, pages) {
+      const params = new URLSearchParams({ query, pages: String(pages) });
+      const resp = await fetch(`/compare/?${params.toString()}`);
+      if (!resp.ok) throw new Error(`API error: ${resp.status}`);
+      return resp.json();
+    }
+
+    searchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errors.textContent = "";
+      const query = document.getElementById("query").value.trim();
+      const pages = document.getElementById("pages").value;
+      if (query.length < 2) return;
+
+      try {
+        const data = await fetchData(query, pages);
+        setStats(data.summary || {});
+        renderOffers(data.offers || []);
+        renderBest(data.best_prices || []);
+        if (data.errors && data.errors.length) {
+          errors.textContent = data.errors.join("\n");
+        }
+      } catch (err) {
+        errors.textContent = `Не удалось получить данные: ${err.message}`;
+      }
+    });
+  </script>
+</body>
+</html>
