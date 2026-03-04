@@ -1,119 +1,96 @@
-import asyncio
-import os
-import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy.orm import Session
 
-from app.parsers.freedom import FreedomParser
-from app.parsers.kaspi import KaspiParser
+from app.database import get_db
+from app.services.offer_cache import (
+    best_prices,
+    fetch_live_offers,
+    is_fresh,
+    last_global_successful_update,
+    load_cached_offers,
+    normalize_query,
+    save_cached_offers,
+    summarize,
+)
 
 router = APIRouter(prefix="/compare", tags=["Compare"])
-
-
-def _normalize_name(name: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9а-яА-ЯёЁ]+", " ", (name or "").lower())
-    return re.sub(r"\s+", " ", cleaned).strip()
-
-
-def _to_float(value: Any) -> float | None:
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _best_prices(offers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    grouped: Dict[str, Dict[str, Any]] = {}
-    for offer in offers:
-        name = offer.get("name")
-        price = _to_float(offer.get("price"))
-        if not name or price is None:
-            continue
-
-        key = _normalize_name(name)
-        if not key:
-            continue
-
-        bucket = grouped.setdefault(
-            key,
-            {
-                "name": name,
-                "min_price": price,
-                "offers": [],
-            },
-        )
-
-        if price < bucket["min_price"]:
-            bucket["min_price"] = price
-            bucket["name"] = name
-
-        bucket["offers"].append(
-            {
-                "marketplace": offer.get("marketplace"),
-                "price": price,
-                "link": offer.get("link"),
-            }
-        )
-
-    result = list(grouped.values())
-    result.sort(key=lambda x: x["min_price"])
-    return result[:100]
 
 
 @router.get("/")
 async def compare_prices(
     query: str = Query(..., min_length=2, description="Что ищем, например: iPhone 15"),
     pages: int = Query(1, ge=1, le=5),
+    force_refresh: bool = Query(False, description="Игнорировать кэш и сходить в источники"),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    kaspi_parser = KaspiParser()
-    freedom_parser = FreedomParser(city_cookie_value=os.getenv("FREEDOM_CITY_COOKIE"))
+    query_key = normalize_query(query)
+    cached_offers, cached_last_success = load_cached_offers(db=db, query_key=query_key, pages=pages)
 
-    errors: List[str] = []
+    if cached_offers and not force_refresh and is_fresh(cached_last_success):
+        best = best_prices(cached_offers)
+        return {
+            "query": query,
+            "pages": pages,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "source": "cache",
+            "last_successful_update": cached_last_success.isoformat() if cached_last_success else None,
+            "summary": summarize(cached_offers),
+            "offers": cached_offers,
+            "best_prices": best,
+            "errors": [],
+        }
 
-    kaspi_task = asyncio.to_thread(kaspi_parser.parse_multiple_pages, pages, query)
-    freedom_task = freedom_parser.parse_multiple_pages(pages=pages, query=query, concurrency=2)
+    live = await fetch_live_offers(query=query, pages=pages)
+    live_offers: List[Dict[str, Any]] = live["offers"]
+    live_errors: List[str] = live["errors"]
 
-    kaspi_result, freedom_result = await asyncio.gather(
-        kaspi_task,
-        freedom_task,
-        return_exceptions=True,
-    )
+    if live_offers:
+        last_success = save_cached_offers(
+            db=db,
+            query=query,
+            query_key=query_key,
+            pages=pages,
+            offers=live_offers,
+        )
+        best = best_prices(live_offers)
+        return {
+            "query": query,
+            "pages": pages,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "source": "live",
+            "last_successful_update": last_success.isoformat(),
+            "summary": summarize(live_offers),
+            "offers": live_offers,
+            "best_prices": best,
+            "errors": live_errors,
+        }
 
-    kaspi_products: List[Dict[str, Any]] = []
-    freedom_products: List[Dict[str, Any]] = []
+    if cached_offers:
+        best = best_prices(cached_offers)
+        return {
+            "query": query,
+            "pages": pages,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "source": "stale_cache",
+            "last_successful_update": cached_last_success.isoformat() if cached_last_success else None,
+            "summary": summarize(cached_offers),
+            "offers": cached_offers,
+            "best_prices": best,
+            "errors": live_errors or ["Live parsing failed, showing stale cache."],
+        }
 
-    if isinstance(kaspi_result, Exception):
-        errors.append(f"Kaspi parser error: {kaspi_result}")
-    else:
-        kaspi_products = kaspi_result
-
-    if isinstance(freedom_result, Exception):
-        errors.append(f"Freedom parser error: {freedom_result}")
-    else:
-        freedom_products = freedom_result
-        if freedom_parser.last_errors:
-            errors.extend([f"Freedom parser error: {msg}" for msg in freedom_parser.last_errors])
-
-    offers = kaspi_products + freedom_products
-    offers.sort(key=lambda x: _to_float(x.get("price")) or float("inf"))
-
-    best_prices = _best_prices(offers)
-
+    global_last = last_global_successful_update(db)
     return {
         "query": query,
         "pages": pages,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "summary": {
-            "kaspi_count": len(kaspi_products),
-            "freedom_count": len(freedom_products),
-            "total_offers": len(offers),
-            "best_items": len(best_prices),
-        },
-        "offers": offers[:250],
-        "best_prices": best_prices,
-        "errors": errors,
+        "source": "empty",
+        "last_successful_update": global_last.isoformat() if global_last else None,
+        "summary": summarize([]),
+        "offers": [],
+        "best_prices": [],
+        "errors": live_errors or ["No cached data and no live offers found."],
     }

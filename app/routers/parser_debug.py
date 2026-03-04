@@ -23,6 +23,7 @@ def kaspi_test(
         "sample": products[:5],
         "attempts": parser.last_attempts,
         "errors": parser.last_errors,
+        "debug": parser.last_debug,
     }
 
 

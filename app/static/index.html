@@ -33,7 +33,7 @@
     }
     h1 { margin: 0 0 8px; font-size: 28px; }
     .muted { color: var(--muted); margin: 0 0 16px; }
-    form { display: grid; grid-template-columns: 1fr 120px 130px; gap: 10px; }
+    form { display: grid; grid-template-columns: 1fr 120px 150px 130px; gap: 10px; }
     input, select, button {
       width: 100%;
       border: 1px solid var(--line);
@@ -56,6 +56,23 @@
       gap: 10px;
       flex-wrap: wrap;
     }
+    .source {
+      margin-top: 10px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .inline-check {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: #36506f;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 0 10px;
+      background: #fff;
+    }
+    .inline-check input { width: auto; }
     .stat {
       background: #f8fbff;
       border: 1px solid #d9e8ff;
@@ -108,7 +125,7 @@
   <div class="wrap">
     <div class="panel">
       <h1>Price Comparison</h1>
-      <p class="muted">Демо-витрина для предзащиты: сравнение цен по Kaspi и Freedom.</p>
+      <p class="muted">Сравнение цен в маркетплейсах</p>
       <form id="searchForm">
         <input id="query" name="query" type="text" placeholder="Например: iPhone 15 128" required minlength="2" />
         <select id="pages" name="pages">
@@ -116,10 +133,15 @@
           <option value="2">2 стр.</option>
           <option value="3">3 стр.</option>
         </select>
+        <label class="inline-check">
+          <input id="forceRefresh" type="checkbox" />
+          Обновить live
+        </label>
         <button type="submit">Найти</button>
       </form>
 
       <div id="stats" class="stats"></div>
+      <div id="sourceInfo" class="source"></div>
       <div id="errors" class="error"></div>
     </div>
 
@@ -159,6 +181,7 @@
     const searchForm = document.getElementById("searchForm");
     const stats = document.getElementById("stats");
     const errors = document.getElementById("errors");
+    const sourceInfo = document.getElementById("sourceInfo");
     const offersBody = document.querySelector("#offersTable tbody");
     const bestBody = document.querySelector("#bestTable tbody");
 
@@ -181,6 +204,14 @@
         div.textContent = `${label}: ${value}`;
         stats.appendChild(div);
       });
+    }
+
+    function setSourceInfo(data) {
+      const src = data.source || "unknown";
+      const updated = data.last_successful_update
+        ? new Date(data.last_successful_update).toLocaleString("ru-RU")
+        : "n/a";
+      sourceInfo.textContent = `Источник: ${src}. Последнее успешное обновление: ${updated}`;
     }
 
     function renderOffers(offers) {
@@ -217,8 +248,12 @@
       });
     }
 
-    async function fetchData(query, pages) {
-      const params = new URLSearchParams({ query, pages: String(pages) });
+    async function fetchData(query, pages, forceRefresh) {
+      const params = new URLSearchParams({
+        query,
+        pages: String(pages),
+        force_refresh: forceRefresh ? "true" : "false"
+      });
       const resp = await fetch(`/compare/?${params.toString()}`);
       if (!resp.ok) throw new Error(`API error: ${resp.status}`);
       return resp.json();
@@ -229,11 +264,13 @@
       errors.textContent = "";
       const query = document.getElementById("query").value.trim();
       const pages = document.getElementById("pages").value;
+      const forceRefresh = document.getElementById("forceRefresh").checked;
       if (query.length < 2) return;
 
       try {
-        const data = await fetchData(query, pages);
+        const data = await fetchData(query, pages, forceRefresh);
         setStats(data.summary || {});
+        setSourceInfo(data || {});
         renderOffers(data.offers || []);
         renderBest(data.best_prices || []);
         if (data.errors && data.errors.length) {
