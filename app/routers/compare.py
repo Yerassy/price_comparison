@@ -13,6 +13,7 @@ from app.services.offer_cache import (
     last_global_successful_update,
     load_cached_offers,
     load_recent_searches,
+    load_related_cached_offers,
     popular_searches,
     normalize_query,
     save_cached_offers,
@@ -114,6 +115,34 @@ async def compare_prices(
             "last_successful_update": cached_last_success.isoformat() if cached_last_success else None,
             "summary": summarize(cached_offers),
             "offers": cached_offers,
+            "best_prices": best,
+            "errors": errors,
+        }
+
+    fallback_offers, fallback_last_success = load_related_cached_offers(db=db, query=query)
+    if fallback_offers:
+        best = best_prices(fallback_offers)
+        errors = (live_errors or []) + [
+            "Live parsing did not find items, showing saved offers from previous searches."
+        ]
+        history = save_search_history(
+            db=db,
+            query=query,
+            query_key=query_key,
+            pages=pages,
+            source="fallback_cache",
+            offers=fallback_offers,
+            errors=errors,
+        )
+        return {
+            "query": query,
+            "pages": pages,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "source": "fallback_cache",
+            "search_history_id": history.id,
+            "last_successful_update": fallback_last_success.isoformat() if fallback_last_success else None,
+            "summary": summarize(fallback_offers),
+            "offers": fallback_offers,
             "best_prices": best,
             "errors": errors,
         }

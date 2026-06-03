@@ -4,6 +4,8 @@ services:
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
+    dockerCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
     envVars:
       - key: DATABASE_URL
         fromDatabase:
@@ -15,6 +17,8 @@ services:
         value: "*/30 * * * *"
       - key: CACHE_TTL_MINUTES
         value: "120"
+      - key: LIVE_PARSER_TIMEOUT_SECONDS
+        value: "8"
       - key: SCHEDULER_TIMEZONE
         value: Asia/Almaty
       - key: PARSER_MODE

@@ -182,62 +182,53 @@ def popular_searches(db: Session, limit: int = 10) -> List[Dict[str, Any]]:
 
 async def fetch_live_offers(query: str, pages: int) -> Dict[str, Any]:
     parser_mode = os.getenv("PARSER_MODE", "auto").lower()
-    kaspi_parser = KaspiParser()
-    freedom_parser = FreedomParser(city_cookie_value=os.getenv("FREEDOM_CITY_COOKIE"))
-    mechta_parser = MechtaParser()
-    sulpak_parser = SulpakParser(parser_mode=parser_mode)
-    technodom_parser = TechnodomParser()
+    parser_timeout_s = float(os.getenv("LIVE_PARSER_TIMEOUT_SECONDS", "8"))
+    kaspi_parser = KaspiParser(timeout_s=parser_timeout_s)
+    freedom_parser = FreedomParser(
+        city_cookie_value=os.getenv("FREEDOM_CITY_COOKIE"),
+        timeout_s=parser_timeout_s,
+    )
+    mechta_parser = MechtaParser(timeout_s=parser_timeout_s)
+    sulpak_parser = SulpakParser(timeout_s=parser_timeout_s, parser_mode=parser_mode)
+    technodom_parser = TechnodomParser(timeout_s=parser_timeout_s)
     errors: List[str] = []
 
-    kaspi_task = asyncio.to_thread(kaspi_parser.parse_multiple_pages, pages, query)
-    freedom_task = freedom_parser.parse_multiple_pages(pages=pages, query=query, concurrency=2)
-    mechta_task = asyncio.to_thread(mechta_parser.parse_multiple_pages, pages, query)
-    sulpak_task = asyncio.to_thread(sulpak_parser.parse_multiple_pages, pages, query)
-    technodom_task = asyncio.to_thread(technodom_parser.parse_multiple_pages, pages, query)
-    kaspi_result, freedom_result, mechta_result, sulpak_result, technodom_result = await asyncio.gather(
-        kaspi_task,
-        freedom_task,
-        mechta_task,
-        sulpak_task,
-        technodom_task,
-        return_exceptions=True,
+    async def run_parser(label: str, parser: Any, parser_call: Any) -> Tuple[str, Any, Exception | None]:
+        try:
+            result = await asyncio.wait_for(parser_call, timeout=parser_timeout_s)
+            return label, result, None
+        except TimeoutError as exc:
+            return label, [], exc
+        except Exception as exc:
+            return label, [], exc
+
+    parser_calls = [
+        ("Kaspi", kaspi_parser, asyncio.to_thread(kaspi_parser.parse_multiple_pages, pages, query)),
+        ("Freedom", freedom_parser, freedom_parser.parse_multiple_pages(pages=pages, query=query, concurrency=2)),
+        ("Mechta", mechta_parser, asyncio.to_thread(mechta_parser.parse_multiple_pages, pages, query)),
+        ("Sulpak", sulpak_parser, asyncio.to_thread(sulpak_parser.parse_multiple_pages, pages, query)),
+        ("Technodom", technodom_parser, asyncio.to_thread(technodom_parser.parse_multiple_pages, pages, query)),
+    ]
+
+    results = await asyncio.gather(
+        *(run_parser(label, parser, call) for label, parser, call in parser_calls),
+        return_exceptions=False,
     )
 
     offers: List[Dict[str, Any]] = []
-    if isinstance(kaspi_result, Exception):
-        errors.append("Kaspi parser temporarily unavailable for this query.")
-    else:
-        offers.extend(kaspi_result)
-        if kaspi_parser.last_errors and not kaspi_result:
-            errors.append("Kaspi parser returned no items.")
+    for label, result, exc in results:
+        if exc is not None:
+            if isinstance(exc, TimeoutError):
+                errors.append(f"{label} parser timed out after {parser_timeout_s:g}s.")
+            else:
+                errors.append(f"{label} parser temporarily unavailable for this query.")
+            continue
 
-    if isinstance(freedom_result, Exception):
-        errors.append("Freedom parser temporarily unavailable for this query.")
-    else:
-        offers.extend(freedom_result)
-        if freedom_parser.last_errors and not freedom_result:
-            errors.append("Freedom parser returned no relevant items.")
-
-    if isinstance(mechta_result, Exception):
-        errors.append("Mechta parser temporarily unavailable for this query.")
-    else:
-        offers.extend(mechta_result)
-        if mechta_parser.last_errors and not mechta_result:
-            errors.append("Mechta parser returned no items.")
-
-    if isinstance(sulpak_result, Exception):
-        errors.append("Sulpak parser temporarily unavailable for this query.")
-    else:
-        offers.extend(sulpak_result)
-        if sulpak_parser.last_errors and not sulpak_result:
-            errors.append("Sulpak parser returned no items.")
-
-    if isinstance(technodom_result, Exception):
-        errors.append("Technodom parser temporarily unavailable for this query.")
-    else:
-        offers.extend(technodom_result)
-        if technodom_parser.last_errors and not technodom_result:
-            errors.append("Technodom parser returned no items.")
+        parser = next(p for current_label, p, _ in parser_calls if current_label == label)
+        result = result or []
+        offers.extend(result)
+        if getattr(parser, "last_errors", None) and not result:
+            errors.append(f"{label} parser returned no items.")
 
     offers = filter_offers_by_query(offers, query=query)
     return {"offers": offers, "errors": errors}
@@ -274,6 +265,40 @@ def load_cached_offers(
 
     last_success = max((r.fetched_at for r in rows), default=None)
     return offers, last_success
+
+
+def load_related_cached_offers(
+    db: Session,
+    query: str,
+    limit: int = 250,
+) -> Tuple[List[Dict[str, Any]], datetime | None]:
+    scan_limit = int(os.getenv("CACHE_FALLBACK_SCAN_LIMIT", "2000"))
+    rows = (
+        db.query(ParsedOffer)
+        .order_by(ParsedOffer.fetched_at.desc(), ParsedOffer.id.desc())
+        .limit(scan_limit)
+        .all()
+    )
+    if not rows:
+        return [], None
+
+    offers = [
+        {
+            "external_id": row.external_id,
+            "name": clean_offer_name(row.name),
+            "brand": row.brand,
+            "price": row.price,
+            "rating": row.rating,
+            "reviews": row.reviews,
+            "link": row.link,
+            "marketplace": row.marketplace,
+        }
+        for row in rows
+    ]
+    filtered = filter_offers_by_query(offers, query=query)[:limit]
+    if not filtered:
+        return [], None
+    return filtered, max((row.fetched_at for row in rows), default=None)
 
 
 def save_cached_offers(
