@@ -369,10 +369,13 @@ class TechnodomParser:
         if not query:
             return []
 
-        playwright_items = self._parse_via_playwright(page=page, query=query)
-        if playwright_items:
-            filtered = self._filter_relevant(playwright_items, query)
-            return filtered or playwright_items
+        if self.parser_mode == "playwright":
+            playwright_items = self._parse_via_playwright(page=page, query=query)
+            if playwright_items:
+                filtered = self._filter_relevant(playwright_items, query)
+                return filtered or playwright_items
+            self.last_errors.append("Technodom parser returned no items in Playwright mode.")
+            return []
 
         query_variants = [re.sub(r"\s+", " ", query).strip()]
         for query_variant in self._query_variants(query):
@@ -404,6 +407,12 @@ class TechnodomParser:
                     if items:
                         filtered = self._filter_relevant(items, query)
                         return filtered or items
+
+        if self.parser_mode == "auto":
+            playwright_items = self._parse_via_playwright(page=page, query=query)
+            if playwright_items:
+                filtered = self._filter_relevant(playwright_items, query)
+                return filtered or playwright_items
 
         self.last_errors.append("Technodom parser returned no items for this query/page.")
         return []

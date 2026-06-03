@@ -862,7 +862,7 @@ class KaspiParser:
     def parse_page(self, page: int = 1, query: Optional[str] = None) -> List[Dict[str, Any]]:
         self.last_attempts = []
         self.last_debug = {}
-        if query:
+        if query and self.parser_mode == "playwright":
             playwright_cards = self._parse_via_playwright(page=page, query=query)
             if playwright_cards:
                 items = [
@@ -879,6 +879,8 @@ class KaspiParser:
                     for card in playwright_cards
                 ]
                 return filter_marketplace_items(items, query=query, limit=250)
+            self.last_errors.append("Kaspi parser returned no items in Playwright mode.")
+            return []
         request_variants = self._build_search_request_variants(page=page, query=query)
 
         cards: List[Dict[str, Any]] = []
@@ -912,6 +914,24 @@ class KaspiParser:
                 break
 
         if not cards:
+            if query and self.parser_mode == "auto":
+                playwright_cards = self._parse_via_playwright(page=page, query=query)
+                if playwright_cards:
+                    items = [
+                        {
+                            "external_id": card.get("id"),
+                            "name": card.get("title") or card.get("name"),
+                            "brand": card.get("brand"),
+                            "price": card.get("unitSalePrice") or card.get("salePrice") or card.get("price"),
+                            "rating": card.get("rating"),
+                            "reviews": card.get("reviewsQuantity") or card.get("reviews") or card.get("reviews_count"),
+                            "link": card.get("shopLink") or card.get("url") or card.get("link"),
+                            "marketplace": "Kaspi",
+                        }
+                        for card in playwright_cards
+                    ]
+                    return filter_marketplace_items(items, query=query, limit=250)
+
             if self.last_attempts:
                 last_status = self.last_attempts[-1].get("status_code")
                 if last_status and last_status != 200:

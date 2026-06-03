@@ -182,7 +182,7 @@ def popular_searches(db: Session, limit: int = 10) -> List[Dict[str, Any]]:
 
 async def fetch_live_offers(query: str, pages: int) -> Dict[str, Any]:
     parser_mode = os.getenv("PARSER_MODE", "auto").lower()
-    parser_timeout_s = float(os.getenv("LIVE_PARSER_TIMEOUT_SECONDS", "8"))
+    parser_timeout_s = float(os.getenv("LIVE_PARSER_TIMEOUT_SECONDS", "30"))
     kaspi_parser = KaspiParser(timeout_s=parser_timeout_s)
     freedom_parser = FreedomParser(
         city_cookie_value=os.getenv("FREEDOM_CITY_COOKIE"),
@@ -201,6 +201,14 @@ async def fetch_live_offers(query: str, pages: int) -> Dict[str, Any]:
             return label, [], exc
         except Exception as exc:
             return label, [], exc
+
+    def parser_error_details(parser: Any) -> str:
+        details = [
+            str(error).strip()
+            for error in (getattr(parser, "last_errors", None) or [])
+            if str(error).strip()
+        ]
+        return f": {'; '.join(details[:3])}" if details else "."
 
     parser_calls = [
         ("Kaspi", kaspi_parser, asyncio.to_thread(kaspi_parser.parse_multiple_pages, pages, query)),
@@ -221,14 +229,14 @@ async def fetch_live_offers(query: str, pages: int) -> Dict[str, Any]:
             if isinstance(exc, TimeoutError):
                 errors.append(f"{label} parser timed out after {parser_timeout_s:g}s.")
             else:
-                errors.append(f"{label} parser temporarily unavailable for this query.")
+                errors.append(f"{label} parser temporarily unavailable for this query: {exc}")
             continue
 
         parser = next(p for current_label, p, _ in parser_calls if current_label == label)
         result = result or []
         offers.extend(result)
         if getattr(parser, "last_errors", None) and not result:
-            errors.append(f"{label} parser returned no items.")
+            errors.append(f"{label} parser returned no items{parser_error_details(parser)}")
 
     offers = filter_offers_by_query(offers, query=query)
     return {"offers": offers, "errors": errors}

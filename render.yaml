@@ -18,7 +18,7 @@ services:
       - key: CACHE_TTL_MINUTES
         value: "120"
       - key: LIVE_PARSER_TIMEOUT_SECONDS
-        value: "8"
+        value: "30"
       - key: SCHEDULER_TIMEZONE
         value: Asia/Almaty
       - key: PARSER_MODE

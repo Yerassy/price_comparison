@@ -615,15 +615,14 @@ class MechtaParser:
             if query_variant and query_variant not in query_variants:
                 query_variants.append(query_variant)
 
-        if self.parser_mode in {"playwright", "auto"}:
+        if self.parser_mode == "playwright":
             for query_variant in query_variants:
                 browser_items = self._parse_with_playwright(page=page, query=query_variant)
                 if browser_items:
                     return self._filter_relevant(browser_items, query)
 
-            if self.parser_mode == "playwright":
-                self.last_errors.append("Mechta parser returned no items in Playwright mode.")
-                return []
+            self.last_errors.append("Mechta parser returned no items in Playwright mode.")
+            return []
 
         urls: List[str] = []
         for query_variant in query_variants:
@@ -665,6 +664,12 @@ class MechtaParser:
                     return self._filter_relevant(items, query)
 
                 self.last_debug["html_snippet"] = resp.text[:1200]
+
+        if self.parser_mode == "auto":
+            for query_variant in query_variants:
+                browser_items = self._parse_with_playwright(page=page, query=query_variant)
+                if browser_items:
+                    return self._filter_relevant(browser_items, query)
 
         self.last_errors.append("Mechta parser returned no items for this query/page.")
         return []
