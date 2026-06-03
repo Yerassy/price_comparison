@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: price-comparison-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: price-comparison-db
+          property: connectionString
+      - key: RUN_REFRESH_ON_STARTUP
+        value: "0"
+      - key: CACHE_REFRESH_CRON
+        value: "*/30 * * * *"
+      - key: CACHE_TTL_MINUTES
+        value: "120"
+      - key: SCHEDULER_TIMEZONE
+        value: Asia/Almaty
+      - key: PARSER_MODE
+        value: auto
+      - key: SULPAK_CITY_ID
+        value: "1"
+
+databases:
+  - name: price-comparison-db
+    plan: free
+    databaseName: price_comparison
+    user: price_comparison

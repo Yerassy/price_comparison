@@ -82,6 +82,11 @@
       font-size: 14px;
     }
     .section { margin-top: 18px; }
+    .history-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
     table {
       width: 100%;
       border-collapse: collapse;
@@ -117,6 +122,7 @@
     a:hover { text-decoration: underline; }
     @media (max-width: 800px) {
       form { grid-template-columns: 1fr; }
+      .history-grid { grid-template-columns: 1fr; }
       th:nth-child(4), td:nth-child(4), th:nth-child(5), td:nth-child(5) { display: none; }
     }
   </style>
@@ -143,6 +149,37 @@
       <div id="stats" class="stats"></div>
       <div id="sourceInfo" class="source"></div>
       <div id="errors" class="error"></div>
+    </div>
+
+    <div class="section history-grid">
+      <div>
+        <h2>Последние поиски</h2>
+        <table id="recentSearchesTable">
+          <thead>
+            <tr>
+              <th>Запрос</th>
+              <th>Источник</th>
+              <th>Офферы</th>
+              <th>Время</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <div>
+        <h2>Популярные запросы</h2>
+        <table id="popularSearchesTable">
+          <thead>
+            <tr>
+              <th>Запрос</th>
+              <th>Поисков</th>
+              <th>Последний раз</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
 
     <div class="section">
@@ -184,10 +221,25 @@
     const sourceInfo = document.getElementById("sourceInfo");
     const offersBody = document.querySelector("#offersTable tbody");
     const bestBody = document.querySelector("#bestTable tbody");
+    const recentSearchesBody = document.querySelector("#recentSearchesTable tbody");
+    const popularSearchesBody = document.querySelector("#popularSearchesTable tbody");
 
     function fmtPrice(price) {
       if (price === null || price === undefined || Number.isNaN(Number(price))) return "n/a";
       return Number(price).toLocaleString("ru-RU") + " ₸";
+    }
+
+    function fmtDate(value) {
+      return value ? new Date(value).toLocaleString("ru-RU") : "n/a";
+    }
+
+    function escapeHtml(value) {
+      return String(value ?? "n/a")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#039;");
     }
 
     function setStats(summary) {
@@ -195,6 +247,9 @@
       const items = [
         ["Kaspi", summary.kaspi_count],
         ["Freedom", summary.freedom_count],
+        ["Mechta", summary.mechta_count],
+        ["Sulpak", summary.sulpak_count],
+        ["Technodom", summary.technodom_count],
         ["Всего офферов", summary.total_offers],
         ["Уникальных товаров", summary.best_items]
       ];
@@ -220,7 +275,7 @@
         const tr = document.createElement("tr");
         tr.innerHTML = `
           <td><span class="tag">${item.marketplace || "n/a"}</span></td>
-          <td>${item.name || "n/a"}</td>
+          <td>${escapeHtml(item.name)}</td>
           <td class="price">${fmtPrice(item.price)}</td>
           <td>${item.rating ?? "n/a"}</td>
           <td>${item.reviews ?? "n/a"}</td>
@@ -240,11 +295,37 @@
 
         const tr = document.createElement("tr");
         tr.innerHTML = `
-          <td>${item.name || "n/a"}</td>
+          <td>${escapeHtml(item.name)}</td>
           <td class="price">${fmtPrice(item.min_price)}</td>
           <td>${links || "n/a"}</td>
         `;
         bestBody.appendChild(tr);
+      });
+    }
+
+    function renderSearchHistory(history) {
+      recentSearchesBody.innerHTML = "";
+      popularSearchesBody.innerHTML = "";
+
+      (history.recent || []).forEach(item => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${escapeHtml(item.query)}</td>
+          <td><span class="tag">${escapeHtml(item.source)}</span></td>
+          <td>${item.offers_count ?? 0}</td>
+          <td>${fmtDate(item.created_at)}</td>
+        `;
+        recentSearchesBody.appendChild(tr);
+      });
+
+      (history.popular || []).forEach(item => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${escapeHtml(item.query)}</td>
+          <td>${item.search_count ?? 0}</td>
+          <td>${fmtDate(item.last_searched_at)}</td>
+        `;
+        popularSearchesBody.appendChild(tr);
       });
     }
 
@@ -256,6 +337,12 @@
       });
       const resp = await fetch(`/compare/?${params.toString()}`);
       if (!resp.ok) throw new Error(`API error: ${resp.status}`);
+      return resp.json();
+    }
+
+    async function fetchSearchHistory() {
+      const resp = await fetch("/compare/history?limit=8");
+      if (!resp.ok) throw new Error(`History API error: ${resp.status}`);
       return resp.json();
     }
 
@@ -273,6 +360,7 @@
         setSourceInfo(data || {});
         renderOffers(data.offers || []);
         renderBest(data.best_prices || []);
+        renderSearchHistory(await fetchSearchHistory());
         if (data.errors && data.errors.length) {
           errors.textContent = data.errors.join("\n");
         }
@@ -280,6 +368,10 @@
         errors.textContent = `Не удалось получить данные: ${err.message}`;
       }
     });
+
+    fetchSearchHistory()
+      .then(renderSearchHistory)
+      .catch(() => {});
   </script>
 </body>
 </html>

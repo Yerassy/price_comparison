@@ -5,6 +5,8 @@ import re
 from typing import Any, Dict, List, Optional
 
 import httpx
+from app.services.query_utils import normalize_query_text, query_variants, split_query_tokens, transliterate_ru_to_lat
+from app.services.search_relevance import filter_marketplace_items
 
 
 class FreedomParser:
@@ -60,10 +62,12 @@ class FreedomParser:
             elif product_url and product_url.startswith("http") is False:
                 product_url = self.base_site_url + "/" + product_url.lstrip("/")
 
+            name = self._normalize_text(item.get("name"))
+
             products.append(
                 {
                     "external_id": item.get("id"),
-                    "name": item.get("name"),
+                    "name": name,
                     "price": item.get("price"),
                     "rating": item.get("rating"),
                     "reviews": item.get("reviews") or item.get("reviews_count"),
@@ -74,8 +78,20 @@ class FreedomParser:
         return products
 
     @staticmethod
-    def _split_tokens(query: str) -> List[str]:
-        return [t for t in re.split(r"[^a-zA-Z0-9а-яА-ЯёЁ]+", query.lower()) if len(t) >= 2]
+    def _normalize_query_text(value: str) -> str:
+        return normalize_query_text(value)
+
+    @classmethod
+    def _transliterate_ru_to_lat(cls, value: str) -> str:
+        return transliterate_ru_to_lat(value)
+
+    @classmethod
+    def _query_variants(cls, query: str) -> List[str]:
+        return query_variants(query)
+
+    @classmethod
+    def _split_tokens(cls, query: str) -> List[str]:
+        return split_query_tokens(query)
 
     async def _get_sitemap_urls(self, client: httpx.AsyncClient) -> List[str]:
         sitemap_candidates = [
@@ -99,14 +115,17 @@ class FreedomParser:
     def _normalize_text(value: str) -> str:
         if not isinstance(value, str):
             return value
+        value = re.sub(r"^[\uFFFD\x00-\x1f\s]+", "", value).strip()
         # Fix mojibake like "Р—Р°..." that appears when utf-8 text was decoded as cp1251.
         if any(ch in value for ch in ("Р", "С", "Ѓ", "Ñ", "Ð")):
             try:
                 fixed = value.encode("cp1251", errors="replace").decode("utf-8", errors="replace")
                 if fixed and fixed != value:
-                    return fixed
+                    value = fixed
             except Exception:
                 pass
+        value = re.sub(r"^[\uFFFD\x00-\x1f\s]+", "", value).strip()
+        value = re.sub(r"^[^\wA-Za-zА-Яа-яЁё]+(?=Apple|Samsung|Xiaomi|Huawei|Honor|Realme|OnePlus|POCO|OPPO|Vivo)\s*", "", value, flags=re.IGNORECASE)
         return value
 
     def _extract_jsonld_products(self, html: str, page_url: str = "") -> List[Dict[str, Any]]:
@@ -213,6 +232,15 @@ class FreedomParser:
             text = normalize_for_match(url)
             return sum(1 for token in tokens if self._token_present(text, token))
 
+        query_variants = self._query_variants(query)
+        intent_phone = any(("iphone" in qv or "apple" in qv) for qv in query_variants)
+
+        if intent_phone:
+            content_urls = [
+                u for u in content_urls
+                if any(x in u.lower() for x in ("/smartfony/", "iphone", "apple"))
+            ] or content_urls
+
         content_urls.sort(key=score, reverse=True)
         start = (page - 1) * 8
         candidates = [u for u in content_urls if score(u) > 0][start:start + 12]
@@ -251,6 +279,7 @@ class FreedomParser:
                 soft_items.append(item)
 
         selected = strict_items if strict_items else soft_items
+        selected = filter_marketplace_items(selected, query=query, limit=250)
 
         unique: Dict[str, Dict[str, Any]] = {}
         for item in selected:
@@ -264,6 +293,7 @@ class FreedomParser:
     async def parse_page(self, page: int = 1, query: Optional[str] = None) -> List[Dict[str, Any]]:
         self.last_attempts = []
         search_keys = ["search", "q", "text", "query"] if query else [None]
+        query_variants = self._query_variants(query or "") if query else [""]
         async with httpx.AsyncClient(
             headers=self.headers,
             cookies=self.cookies,
@@ -271,41 +301,42 @@ class FreedomParser:
             follow_redirects=True,
         ) as client:
             for api_url in self.base_api_urls:
-                for key in search_keys:
-                    params: Dict[str, Any] = {"page": page}
-                    if key and query:
-                        params[key] = query
+                for qv in query_variants:
+                    for key in search_keys:
+                        params: Dict[str, Any] = {"page": page}
+                        if key and qv:
+                            params[key] = qv
 
-                    try:
-                        r = await client.get(api_url, params=params)
-                    except httpx.HTTPError as exc:
+                        try:
+                            r = await client.get(api_url, params=params)
+                        except httpx.HTTPError as exc:
+                            self.last_attempts.append(
+                                {"url": api_url, "params": params, "error": str(exc)}
+                            )
+                            continue
+
                         self.last_attempts.append(
-                            {"url": api_url, "params": params, "error": str(exc)}
+                            {"url": str(r.request.url), "status_code": r.status_code}
                         )
-                        continue
 
-                    self.last_attempts.append(
-                        {"url": str(r.request.url), "status_code": r.status_code}
-                    )
+                        if r.status_code in (404, 405):
+                            continue
+                        if r.status_code == 403:
+                            raise RuntimeError(
+                                f"403 Forbidden от Freedom API. URL={str(r.request.url)}. "
+                                f"Пример тела: {r.text[:200]!r}"
+                            )
+                        if r.status_code >= 400:
+                            continue
 
-                    if r.status_code in (404, 405):
-                        continue
-                    if r.status_code == 403:
-                        raise RuntimeError(
-                            f"403 Forbidden от Freedom API. URL={str(r.request.url)}. "
-                            f"Пример тела: {r.text[:200]!r}"
-                        )
-                    if r.status_code >= 400:
-                        continue
+                        try:
+                            data = r.json()
+                        except ValueError:
+                            continue
 
-                    try:
-                        data = r.json()
-                    except ValueError:
-                        continue
-
-                    products = self._extract_products(data)
-                    if products:
-                        return products
+                        products = self._extract_products(data)
+                        if products:
+                            return products
 
             # fallback: если API умер, пытаемся достать товары со страниц сайта
             page_products = await self._parse_via_site_pages(client, query=query, page=page)

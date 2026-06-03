@@ -2,9 +2,11 @@ import json
 import os
 import re
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urlencode, urljoin
 
 import httpx
+from app.services.query_utils import normalize_query_text, query_variants, transliterate_ru_to_lat
+from app.services.search_relevance import filter_marketplace_items
 
 
 class KaspiParser:
@@ -12,9 +14,11 @@ class KaspiParser:
         self.timeout_s = timeout_s
         self.search_url = "https://kaspi.kz/shop/search/"
         self.default_category_url = "https://kaspi.kz/shop/c/categories/"
+        self.parser_mode = os.getenv("KASPI_PARSER_MODE", os.getenv("PARSER_MODE", "auto")).lower()
         self.extra_api_urls = [
             u.strip() for u in os.getenv("KASPI_API_URLS", "").split(",") if u.strip()
         ]
+        self.zone_filter = os.getenv("KASPI_ZONE_FILTER", ":availableInZones:Magnum_ZONE1")
         self.last_attempts: List[Dict[str, Any]] = []
         self.last_errors: List[str] = []
         self.last_debug: Dict[str, Any] = {}
@@ -24,8 +28,37 @@ class KaspiParser:
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/124.0.0.0 Safari/537.36"
             ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Referer": "https://kaspi.kz/",
         }
+
+    @staticmethod
+    def _normalize_query_text(value: str) -> str:
+        return normalize_query_text(value)
+
+    @classmethod
+    def _transliterate_ru_to_lat(cls, value: str) -> str:
+        return transliterate_ru_to_lat(value)
+
+    @classmethod
+    def _query_variants(cls, query: str) -> List[str]:
+        return query_variants(query)
+
+    @staticmethod
+    def _fix_mojibake_text(value: Optional[str]) -> Optional[str]:
+        if not value:
+            return value
+        text = str(value)
+        if "Р" not in text and "С" not in text:
+            return text
+        try:
+            repaired = text.encode("cp1251", errors="strict").decode("utf-8", errors="strict")
+        except Exception:
+            return text
+        repaired_cyr = len(re.findall(r"[А-Яа-яЁё]", repaired))
+        source_cyr = len(re.findall(r"[А-Яа-яЁё]", text))
+        return repaired if repaired_cyr >= source_cyr else text
 
     @staticmethod
     def _extract_braced_object(text: str, start_index: int) -> Optional[str]:
@@ -430,6 +463,113 @@ class KaspiParser:
 
         return cards
 
+    def _parse_via_playwright(self, page: int, query: str) -> List[Dict[str, Any]]:
+        if self.parser_mode not in {"playwright", "auto"}:
+            return []
+
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception as exc:
+            self.last_errors.append(f"Kaspi Playwright unavailable: {exc}")
+            return []
+
+        request_variants = self._build_search_request_variants(page=page, query=query)
+        search_url = request_variants[0]["url"] if request_variants else f"{self.search_url}?text={quote_plus(query)}&page={page}"
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                context = browser.new_context(
+                    user_agent=self.headers["User-Agent"],
+                    locale="ru-RU",
+                    viewport={"width": 1440, "height": 1600},
+                )
+                pg = context.new_page()
+                pg.goto(search_url, wait_until="domcontentloaded", timeout=int(self.timeout_s * 1000))
+                pg.wait_for_timeout(4000)
+                try:
+                    pg.wait_for_selector(".item-card__name-link", timeout=8000)
+                except Exception:
+                    pass
+                html = pg.content()
+                self.last_attempts.append({"url": search_url, "status_code": 200, "mode": "playwright"})
+                self.last_debug["playwright_url"] = search_url
+                self.last_debug["playwright_final_url"] = pg.url
+                self.last_debug["playwright_title"] = self._fix_mojibake_text(pg.title())
+                self.last_debug["playwright_html_length"] = len(html)
+                self.last_debug["playwright_search_result_count"] = pg.locator(".search-result").count()
+                self.last_debug["playwright_item_card_count"] = pg.locator(".item-card").count()
+                self.last_debug["playwright_name_link_count"] = pg.locator(".item-card__name-link").count()
+                self.last_debug["playwright_html_snippet"] = html[:600]
+
+                cards = pg.locator(".item-card")
+                count = cards.count()
+                items: List[Dict[str, Any]] = []
+                for i in range(min(count, 120)):
+                    card = cards.nth(i)
+                    link_el = card.locator(".item-card__name-link").first
+                    if link_el.count() == 0:
+                        continue
+
+                    name = self._fix_mojibake_text((link_el.inner_text() or "").strip()) or ""
+                    href = link_el.get_attribute("href") or ""
+                    price_text = ""
+                    price_nodes = card.locator(".item-card__prices-price")
+                    if price_nodes.count() > 0:
+                        price_text = (price_nodes.first.inner_text() or "").strip()
+
+                    raw_price = re.sub(r"[^\d.]", "", price_text.replace("\xa0", " ").replace(" ", ""))
+                    try:
+                        price = float(raw_price) if raw_price else None
+                    except ValueError:
+                        price = None
+                    if not name or price is None:
+                        continue
+
+                    reviews = None
+                    review_link = card.locator('a[href*="tab=reviews"]').first
+                    if review_link.count() > 0:
+                        review_text = review_link.inner_text() or ""
+                        m = re.search(r"\((\d+)", review_text)
+                        if m:
+                            reviews = int(m.group(1))
+
+                    rating = None
+                    rating_node = card.locator(".rating").first
+                    if rating_node.count() > 0:
+                        cls = rating_node.get_attribute("class") or ""
+                        m = re.search(r"_(\d{2})\b", cls)
+                        if m:
+                            rating = int(m.group(1)) / 10.0
+
+                    product_id = card.get_attribute("data-product-id") or href
+                    full_link = urljoin("https://kaspi.kz", href)
+                    items.append(
+                        {
+                            "id": product_id,
+                            "title": name,
+                            "unitSalePrice": price,
+                            "rating": rating,
+                            "reviewsQuantity": reviews,
+                            "shopLink": full_link,
+                        }
+                    )
+                self.last_debug["playwright_cards_count"] = count
+                if items:
+                    browser.close()
+                    return items
+
+                extracted_cards = self._extract_cards_from_markup(html)
+                self.last_debug["playwright_markup_cards_count"] = len(extracted_cards)
+                if extracted_cards:
+                    browser.close()
+                    return extracted_cards
+
+                browser.close()
+                return []
+        except Exception as exc:
+            self.last_errors.append(f"Kaspi Playwright error: {exc}")
+            return []
+
     @staticmethod
     def _decode_html(raw: bytes) -> str:
         # Try utf-8 first, fallback to cp1251 if text looks like mojibake (РџРѕРёСЃРє...).
@@ -447,10 +587,94 @@ class KaspiParser:
         return utf
 
     def _extract_cards_from_markup(self, html: str) -> List[Dict[str, Any]]:
-        # Last-resort fallback: parse links/prices directly from HTML.
+        # Parse real Kaspi search cards from SSR HTML.
         cards: List[Dict[str, Any]] = []
         seen = set()
+        link_iter = re.finditer(
+            r'<a\b[^>]*class=["\'][^"\']*item-card__name-link[^"\']*["\'][^>]*href=["\'](?P<link>/shop/p/[^"\']+)["\'][^>]*>(?P<title>.*?)</a>',
+            html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
 
+        for match in link_iter:
+            link = match.group("link")
+            if link in seen:
+                continue
+            seen.add(link)
+
+            start = max(0, match.start() - 1500)
+            end = min(len(html), match.end() + 2500)
+            chunk = html[start:end]
+
+            id_match = re.search(
+                r'data-product-id=["\'](?P<id>\d+)["\']',
+                chunk,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            price_match = re.search(
+                r'<span\b[^>]*class=["\'][^"\']*item-card__prices-price[^"\']*["\'][^>]*>(?P<price>.*?)</span>',
+                chunk,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            reviews_match = re.search(
+                r'<a\b[^>]*tab=reviews[^>]*>\((?P<reviews>\d+)\s+[^\)]*\)</a>',
+                chunk,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            rating_match = re.search(
+                r'<span\b[^>]*class=["\'][^"\']*rating[^"\']*_(?P<rating>\d{2})[^"\']*["\']',
+                chunk,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+
+            title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", match.group("title"))).strip()
+            title = self._fix_mojibake_text(title) or title
+
+            price = None
+            if price_match:
+                raw_price = re.sub(r"<[^>]+>", " ", price_match.group("price"))
+                raw_price = raw_price.replace("\xa0", " ").replace(" ", "")
+                raw_price = re.sub(r"[^\d.]", "", raw_price)
+                try:
+                    price = float(raw_price)
+                except ValueError:
+                    price = None
+
+            if not title or price is None:
+                continue
+
+            rating = None
+            if rating_match:
+                try:
+                    rating = int(rating_match.group("rating")) / 10.0
+                except ValueError:
+                    rating = None
+
+            reviews = None
+            if reviews_match:
+                try:
+                    reviews = int(reviews_match.group("reviews"))
+                except ValueError:
+                    reviews = None
+
+            cards.append(
+                {
+                    "id": id_match.group("id") if id_match else link,
+                    "title": title,
+                    "unitSalePrice": price,
+                    "rating": rating,
+                    "reviewsQuantity": reviews,
+                    "shopLink": link,
+                }
+            )
+
+            if len(cards) >= 120:
+                break
+
+        if cards:
+            return cards
+
+        # Generic fallback for unexpected markup variants.
         link_matches = re.finditer(
             r'href=["\'](?P<link>/shop/p/[^"\']+)["\']',
             html,
@@ -462,23 +686,28 @@ class KaspiParser:
                 continue
             seen.add(link)
 
-            start = max(0, m.start() - 600)
-            end = min(len(html), m.end() + 1200)
+            start = max(0, m.start() - 800)
+            end = min(len(html), m.end() + 2500)
             chunk = html[start:end]
 
-            title = None
-            title_match = re.search(r'title=["\']([^"\']{4,200})["\']', chunk, flags=re.IGNORECASE)
-            if title_match:
-                title = title_match.group(1).strip()
-            if not title:
-                text_match = re.search(r'>([^<>]{5,180})</a>', chunk, flags=re.IGNORECASE)
-                if text_match:
-                    title = re.sub(r"\s+", " ", text_match.group(1)).strip()
+            title_match = re.search(
+                r'item-card__name-link[^>]*>(?P<title>.*?)</a>',
+                chunk,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            price_match = re.search(
+                r'item-card__prices-price[^>]*>(?P<price>.*?)</span>',
+                chunk,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
 
+            title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", title_match.group("title"))).strip() if title_match else None
+            title = self._fix_mojibake_text(title) if title else title
             price = None
-            price_match = re.search(r'(\d[\d\s]{2,})\s*₸', chunk)
             if price_match:
-                raw_price = price_match.group(1).replace(" ", "")
+                raw_price = re.sub(r"<[^>]+>", " ", price_match.group("price"))
+                raw_price = raw_price.replace("\xa0", " ").replace(" ", "")
+                raw_price = re.sub(r"[^\d.]", "", raw_price)
                 try:
                     price = float(raw_price)
                 except ValueError:
@@ -580,39 +809,117 @@ class KaspiParser:
 
         return result
 
+    def _build_search_request_variants(self, page: int, query: Optional[str]) -> List[Dict[str, Any]]:
+        if not query:
+            return [{"url": self.default_category_url, "params": {"page": page}}]
+
+        variants: List[Dict[str, Any]] = []
+        seen = set()
+
+        def add(url: str, params: Optional[Dict[str, Any]]) -> None:
+            if params is None:
+                key = (url, None)
+            else:
+                key = (url, tuple(sorted((str(k), str(v)) for k, v in params.items())))
+            if key in seen:
+                return
+            seen.add(key)
+            variants.append({"url": url, "params": params})
+
+        query_variants = [re.sub(r"\s+", " ", query).strip()]
+        for query_variant in self._query_variants(query):
+            if query_variant and query_variant not in query_variants:
+                query_variants.append(query_variant)
+
+        for query_variant in query_variants:
+            browser_params = {
+                "text": query_variant,
+                "q": self.zone_filter,
+                "sort": "relevance",
+                "filteredByCategory": "false",
+                "sc": "",
+            }
+            browser_url = f"{self.search_url}?{urlencode(browser_params)}"
+            browser_page_url = f"{browser_url}&page={page}"
+
+            # This mirrors the URL Kaspi opens from the browser search box.
+            add(browser_url, None)
+            add(browser_page_url, None)
+            add(
+                self.search_url,
+                {
+                    **browser_params,
+                    "page": page,
+                },
+            )
+            add(self.search_url, browser_params)
+            add(self.search_url, {"text": query_variant, "page": page})
+            add(self.search_url, {"text": query_variant})
+            add(f"{self.search_url}?text={quote_plus(query_variant)}&page={page}", None)
+
+        return variants
+
     def parse_page(self, page: int = 1, query: Optional[str] = None) -> List[Dict[str, Any]]:
         self.last_attempts = []
         self.last_debug = {}
         if query:
-            url = f"{self.search_url}?text={quote_plus(query)}&page={page}"
-        else:
-            url = f"{self.default_category_url}?page={page}"
+            playwright_cards = self._parse_via_playwright(page=page, query=query)
+            if playwright_cards:
+                items = [
+                    {
+                        "external_id": card.get("id"),
+                        "name": card.get("title") or card.get("name"),
+                        "brand": card.get("brand"),
+                        "price": card.get("unitSalePrice") or card.get("salePrice") or card.get("price"),
+                        "rating": card.get("rating"),
+                        "reviews": card.get("reviewsQuantity") or card.get("reviews") or card.get("reviews_count"),
+                        "link": card.get("shopLink") or card.get("url") or card.get("link"),
+                        "marketplace": "Kaspi",
+                    }
+                    for card in playwright_cards
+                ]
+                return filter_marketplace_items(items, query=query, limit=250)
+        request_variants = self._build_search_request_variants(page=page, query=query)
 
-        try:
-            response = httpx.get(
-                url,
-                headers=self.headers,
-                timeout=self.timeout_s,
-                follow_redirects=True,
-            )
-        except httpx.HTTPError as exc:
-            self.last_errors.append(str(exc))
-            return []
+        cards: List[Dict[str, Any]] = []
+        final_html = ""
+        final_url = ""
+        for rv in request_variants:
+            try:
+                response = httpx.get(
+                    rv["url"],
+                    params=rv["params"],
+                    headers=self.headers,
+                    timeout=self.timeout_s,
+                    follow_redirects=True,
+                )
+            except httpx.HTTPError as exc:
+                self.last_errors.append(str(exc))
+                continue
 
-        self.last_attempts.append({"url": str(response.request.url), "status_code": response.status_code})
-        if response.status_code != 200:
-            self.last_errors.append(f"Kaspi status {response.status_code} for {response.request.url}")
-            return []
+            self.last_attempts.append({"url": str(response.request.url), "status_code": response.status_code})
+            if response.status_code != 200:
+                continue
 
-        try:
-            html = self._decode_html(response.content)
-            cards = self._extract_cards(html, query=query, page=page, source_url=str(response.request.url))
-            if not cards:
-                self.last_errors.append("Kaspi: cards not found in known payloads (productListData/cards/json scripts/jsonld)")
-                self.last_errors.append(html[:220].replace("\n", " "))
-                self.last_debug = self._collect_script_diagnostics(html)
-        except Exception as exc:
-            self.last_errors.append(f"Kaspi parser internal error: {exc}")
+            final_html = self._decode_html(response.content)
+            final_url = str(response.request.url)
+            try:
+                cards = self._extract_cards(final_html, query=query, page=page, source_url=final_url)
+            except Exception as exc:
+                self.last_errors.append(f"Kaspi parser internal error: {exc}")
+                cards = []
+            if cards:
+                break
+
+        if not cards:
+            if self.last_attempts:
+                last_status = self.last_attempts[-1].get("status_code")
+                if last_status and last_status != 200:
+                    self.last_errors.append(f"Kaspi status {last_status}")
+            self.last_errors.append("Kaspi: cards not found in known payloads (productListData/cards/json scripts/jsonld)")
+            if final_html:
+                self.last_errors.append(final_html[:220].replace("\n", " "))
+                self.last_debug = self._collect_script_diagnostics(final_html)
             return []
 
         products = []
@@ -633,7 +940,7 @@ class KaspiParser:
                 }
             )
 
-        return products
+        return filter_marketplace_items(products, query=query, limit=250) if query else products
 
     def parse_multiple_pages(self, pages: int = 1, query: Optional[str] = None) -> List[Dict[str, Any]]:
         self.last_errors = []
